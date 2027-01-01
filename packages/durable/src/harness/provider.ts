@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { uuidv7 } from "@earendil-works/pi-ai/utils/uuid";
 import { defineDoc } from "../documents.ts";
 import type { TaskRuntime } from "../types.ts";
+import type { RequestPolicy } from "./types.ts";
 
 /** Stable provider-facing identity of one conversation. */
 export type ProviderState = {
@@ -21,6 +22,17 @@ export const ProviderDoc = defineDoc<ProviderState>({
 
 /** Provider session IDs used by each task runtime's Harness. */
 export const providerSessionsByRuntime = new WeakMap<object, Set<string>>();
+
+// Host policy is not a property of the task runtime, which hooks and tools can inspect.
+export const REQUEST_DENIED = "Model request denied by host policy";
+
+// The scheduler already binds each invocation to one private, stable, per-Harness set.
+export const policies = new WeakMap<Set<string>, RequestPolicy>();
+export const failedResolutions = new WeakSet<object>();
+
+export function requestPolicy(runtime: object): RequestPolicy | undefined {
+	return policies.get(providerSessionsByRuntime.get(runtime)!);
+}
 
 /**
  * Return and record the persisted provider identity without writing in the normal path. A legacy conversation without

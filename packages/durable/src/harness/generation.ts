@@ -4,6 +4,7 @@ import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type {
 	Api,
 	AssistantMessage,
+	AssistantMessageEventStream,
 	DeferredHandle,
 	Message,
 	Model,
@@ -47,7 +48,7 @@ import {
 } from "./live.ts";
 import { PartialChanges, type PartialMessage } from "./partial-changes.ts";
 import { planSystemEntry, renderSections, replaySections } from "./prompt.ts";
-import { ensureProviderSessionId } from "./provider.ts";
+import { ensureProviderSessionId, failedResolutions, REQUEST_DENIED, requestPolicy } from "./provider.ts";
 import { conversationTail } from "./run-ends.ts";
 import { endedByCrashes } from "./scheduler.ts";
 import { appendToolResult, harnessError, ToolTask, type ToolTaskResult } from "./tool.ts";
@@ -62,6 +63,7 @@ import type {
 	HookTask,
 	ModelRef,
 	PromptInput,
+	RequestPolicy,
 	RunSummary,
 	ToolControl,
 	UserInput,
@@ -178,6 +180,7 @@ type Request = {
 };
 
 const DEFAULT_POLL_AFTER_MS = 5000;
+const STREAM_FAILED = "Model stream failed after host dispatch started";
 
 /**
  * Built-in generation task: prepares the positional system prompt and tool loadout, requests or polls the model,
@@ -204,10 +207,21 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 		prepare: async (task, runtime, context) => {
 			if (cutOffTooOften(task, runtime)) return endCutOff(runtime, task, context);
 			const { conversationId } = runtime;
+			const protectedRequest = requestPolicy(runtime) !== undefined;
 			const agent = await runtime.agent(context);
+			if (protectedRequest && failedResolutions.has(agent)) return failModelError(runtime, REQUEST_DENIED, context);
 			const settings = runtime.settings;
 			const { model, thinkingLevel } = agent;
-			const resolved = model === undefined ? undefined : runtime.models.getModel(model.provider, model.modelId);
+			const resolved = model === undefined ? undefined : resolveModel(runtime, model);
+			if (
+				protectedRequest &&
+				(model === undefined ||
+					resolved?.provider !== model.provider ||
+					resolved.id !== model.modelId ||
+					settings.stream.deferred)
+			) {
+				return failModelError(runtime, REQUEST_DENIED, context);
+			}
 			if (model === undefined || resolved === undefined) return failNoModel(runtime, model, context);
 			const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
 			if (compacted !== undefined && overflow !== undefined) {
@@ -236,23 +250,28 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 				env = await runtime.env(context);
 			} catch (error) {
 				if (context.abortSignal?.aborted) throw error;
+				if (protectedRequest) return failModelError(runtime, REQUEST_DENIED, context);
 				runtime.report(error, { kind: "host", callback: "env" });
 			}
 			const input: PromptInput = { conversationId, agent, env, shown: Object.fromEntries(shown), read: runtime };
+			let sectionFailed = false;
 			const desired = await renderSections(
 				agent.sections,
 				input,
 				shown,
-				(error, section) =>
+				(error, section) => {
+					sectionFailed = true;
 					runtime.report(error, {
 						kind: "extension",
 						...optionalExtension(sectionExtension(agent, section.key)),
-					}),
+					});
+				},
 				context,
 			);
+			if (protectedRequest && sectionFailed) return failModelError(runtime, REQUEST_DENIED, context);
 			const entry = planSystemEntry(view, desired, agent.tools, runtime.now());
 			const threshold =
-				compacted === undefined
+				!protectedRequest && compacted === undefined
 					? thresholdCompaction(
 							view,
 							entry,
@@ -307,29 +326,62 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 				context,
 				PROGRESS_COMMIT,
 			);
-			const model = runtime.models.getModel(ref.provider, ref.modelId);
+			const policy = requestPolicy(runtime);
+			const model = resolveModel(runtime, ref);
+			if (
+				policy !== undefined &&
+				(model?.provider !== ref.provider || model.id !== ref.modelId || streamOptions.deferred)
+			) {
+				return failModelError(runtime, REQUEST_DENIED, context);
+			}
 			if (model === undefined) return failNoModel(runtime, ref, context);
 			const view = await runtime.context(conversationId, context, { at: cutoff });
-			let messages = view.messages;
+			// Isolate mutable hook arguments from the native view used by the host for validation.
+			let messages = policy === undefined ? view.messages : structuredClone(view.messages);
+			let hookFailed = false;
 			await runtime.hooks.each("beforeRequest", async (hook) => {
-				const replaced = await hook({ messages }, runtime, context);
-				if (replaced !== undefined) messages = replaced.messages;
+				try {
+					const replaced = await hook({ messages }, runtime, context);
+					if (replaced !== undefined) messages = replaced.messages;
+				} catch (error) {
+					// The ordinary hook runner reports and continues. Remember a refusal across later hooks.
+					hookFailed = true;
+					throw error;
+				}
 			});
+			if (policy !== undefined && (hookFailed || failedResolutions.has(await runtime.agent(context)))) {
+				return failModelError(runtime, REQUEST_DENIED, context);
+			}
 			const options: SimpleStreamOptions = {
 				...streamOptions,
 				signal: runtime.signal,
 				telemetry: context.telemetry,
 				sessionId: await ensureProviderSessionId(runtime, context),
 				...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
-				onPayload: (payload) => providerPayload(runtime, model, payload, context),
 			};
-			const message = await streamResponse(runtime, model, messages, options, attempt, context);
+			if (policy === undefined) options.onPayload = (payload) => providerPayload(runtime, model, payload, context);
+			else {
+				delete options.onPayload;
+				options.maxRetries = 0;
+			}
+			const transport = policy === undefined ? undefined : { policy, started: false };
+			let message: AssistantMessage;
+			try {
+				message = await streamResponse(runtime, model, messages, options, attempt, view, transport, context);
+			} catch (error) {
+				if (transport === undefined || runtime.signal.aborted) throw error;
+				return failModelError(runtime, transport.started ? STREAM_FAILED : REQUEST_DENIED, context);
+			}
+			if (transport !== undefined && message.stopReason === "deferred")
+				return failModelError(runtime, STREAM_FAILED, context);
 			const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
 			await classify(runtime, request, message, context);
 		},
 		/** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
 		retry: async (task, runtime, context) => {
 			const { attempt, compacted, until, poll } = task.state.checkpoint;
+			if (poll !== undefined && requestPolicy(runtime) !== undefined)
+				return failModelError(runtime, REQUEST_DENIED, context);
 			if (cutOffTooOften(task, runtime)) return endCutOff(runtime, task, context);
 			if (until > runtime.now()) return runtime.sleepUntil(until, task.state.checkpoint, context);
 			await runtime.commit(async (tx) => {
@@ -350,6 +402,7 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 		},
 		/** After the sleep until `pollAt`; a run before it (an early wake, or a record of an earlier version) sleeps again. */
 		poll: async (task, runtime, context) => {
+			if (requestPolicy(runtime) !== undefined) return failModelError(runtime, REQUEST_DENIED, context);
 			const { attempt, compacted, model: ref, thinkingLevel, cutoff, handle, pollAt } = task.state.checkpoint;
 			if (cutOffTooOften(task, runtime)) return endCutOff(runtime, task, context);
 			// The host stopped while the poll's fetch was in flight: a failed attempt, as for a request. Checked before the
@@ -499,6 +552,16 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 	},
 });
 
+/** A failing host catalog is not permission to fall back to another route. */
+function resolveModel(runtime: Runtime, ref: ModelRef): Model<Api> | undefined {
+	try {
+		return runtime.models.getModel(ref.provider, ref.modelId);
+	} catch (error) {
+		if (requestPolicy(runtime) === undefined) throw error;
+		return undefined;
+	}
+}
+
 /** The calls `callIds` of the assistant entry, in the given order. */
 async function readCalls(
 	runtime: Runtime,
@@ -566,6 +629,8 @@ async function failModelError(runtime: Runtime, text: string, context: Context):
 	await runtime.commit(async (tx) => {
 		const failure = await prepareFailure(tx, runtime);
 		const live = await tx.doc(LiveDoc, runtime.conversationId);
+		// A protected transport can throw after progress committed. Keep that partial and its usage before endRun clears it.
+		if (requestPolicy(runtime) !== undefined) await convertPartial(tx, live, runtime.conversationId);
 		await endFailedRun(tx, runtime, live, failure, { status: "unanswered", reason: "model_error", detail: text });
 		return {
 			status: "terminal",
@@ -666,6 +731,7 @@ async function cancelDeferred(
 	checkpoint: { readonly model: ModelRef; readonly handle: DeferredHandle },
 	context: Context,
 ): Promise<void> {
+	if (requestPolicy(runtime) !== undefined) return;
 	const model = runtime.models.getModel(checkpoint.model.provider, checkpoint.model.modelId);
 	if (model === undefined) return;
 	try {
@@ -775,6 +841,8 @@ async function streamResponse(
 	messages: readonly Message[],
 	options: SimpleStreamOptions,
 	attempt: number,
+	view: ContextView,
+	transport: ProtectedAttempt | undefined,
 	context: Context,
 ): Promise<AssistantMessage> {
 	const interval = runtime.settings.progress.partialIntervalMs;
@@ -819,7 +887,17 @@ async function streamResponse(
 			});
 	};
 	try {
-		const events = runtime.models.streamSimple(model, { messages: [...messages] }, options);
+		let events: AssistantMessageEventStream;
+		if (transport === undefined) {
+			events = runtime.models.streamSimple(model, { messages: [...messages] }, options);
+		} else {
+			const { conversationId, taskId, signal } = runtime;
+			signal.throwIfAborted();
+			const input = { conversationId, taskId, signal, model, messages, options, attempt, view };
+			const plan = await transport.policy.prepare(input, runtime, context);
+			if (plan === null) throw new Error(REQUEST_DENIED);
+			events = dispatchRequest(transport, plan, input);
+		}
 		for await (const event of events) {
 			// A partial without content, such as pi-ai's opening `start` event, shows nothing; a deferred response
 			// never gets past it, so it never leaves a partial.
@@ -834,6 +912,45 @@ async function streamResponse(
 		timer?.();
 		await inFlight;
 	}
+}
+
+/** Only Durable writes this latch, before entering host transport even if it throws. */
+type ProtectedAttempt = { readonly policy: RequestPolicy; started: boolean };
+
+type Plan = NonNullable<Awaited<ReturnType<RequestPolicy["prepare"]>>>;
+const spent = new WeakSet<Plan["dispatch"]>();
+
+/** No await between the host's decision and stream start. A saved start loses authority on return or throw. */
+function dispatchRequest(
+	attempt: ProtectedAttempt,
+	plan: Plan,
+	input: Parameters<RequestPolicy["prepare"]>[0],
+): AssistantMessageEventStream {
+	const { dispatch, stream, messages } = plan;
+	if (spent.has(dispatch)) throw new Error(REQUEST_DENIED);
+	spent.add(dispatch);
+	let active = true;
+	let calls = 0;
+	let events: AssistantMessageEventStream | undefined;
+	let result: unknown;
+	try {
+		input.signal.throwIfAborted();
+		result = dispatch.call(plan, () => {
+			if (!active || ++calls !== 1) return;
+			input.signal.throwIfAborted();
+			attempt.started = true;
+			events = stream.call(plan, { ...input, messages });
+		});
+	} finally {
+		active = false;
+	}
+	// TypeScript's void callbacks also accept async functions. Close the latch before observing a thenable.
+	if (result !== undefined) {
+		void Promise.resolve(result).catch(() => {});
+		throw new Error(REQUEST_DENIED);
+	}
+	if (calls !== 1 || events === undefined) throw new Error(REQUEST_DENIED);
+	return events;
 }
 
 /** Classify a terminal provider message in one commit that also clears the partial. */
@@ -883,7 +1000,7 @@ async function classify(
 	const settings = runtime.settings;
 	const overflow = message.stopReason === "error" && isContextOverflow(message);
 	const compaction =
-		overflow && compacted === undefined
+		overflow && compacted === undefined && requestPolicy(runtime) === undefined
 			? compactionPolicy(settings, ref, (await runtime.agent(context)).compaction)
 			: undefined;
 	if (compaction?.enabled === true) {

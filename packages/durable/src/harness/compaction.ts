@@ -26,7 +26,7 @@ import {
 	type LiveState,
 	removeCompactionStatus,
 } from "./live.ts";
-import { ensureProviderSessionId } from "./provider.ts";
+import { ensureProviderSessionId, requestPolicy } from "./provider.ts";
 import { admitSubmission } from "./submissions.ts";
 import type {
 	CompactionHooks,
@@ -118,6 +118,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 	initial: () => ({ phase: "select" }),
 	phases: {
 		select: async (task, runtime, context) => {
+			if (requestPolicy(runtime) !== undefined) return complete(runtime, context);
 			if (cutOffTooOften(task, runtime)) return failCutOff(runtime, task, context);
 			const { conversationId } = runtime;
 			const agent = await runtime.agent(context);
@@ -158,6 +159,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			await runtime.commit(() => ({ status: "running", checkpoint: { phase: "summarize", ...request } }), context);
 		},
 		summarize: async (task, runtime, context) => {
+			if (requestPolicy(runtime) !== undefined) return complete(runtime, context);
 			if (cutOffTooOften(task, runtime)) return failCutOff(runtime, task, context);
 			const { phase: _, ...request } = task.state.checkpoint;
 			const { model: ref, thinkingLevel, streamOptions, tail, firstKept, attempt } = request;
@@ -224,6 +226,7 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 		},
 		/** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
 		retry: async (task, runtime, context) => {
+			if (requestPolicy(runtime) !== undefined) return complete(runtime, context);
 			const { phase: _, until, ...request } = task.state.checkpoint;
 			if (cutOffTooOften(task, runtime)) return failCutOff(runtime, task, context);
 			if (until > runtime.now()) return runtime.sleepUntil(until, task.state.checkpoint, context);
