@@ -406,6 +406,12 @@ export interface MutableModels extends Models {
 }
 
 export interface CreateModelsOptions {
+	/**
+	 * Deny model requests before request auth and hide raw providers from getProvider/getProviders.
+	 * Captured at construction. Catalog, account and refresh operations remain available; this is
+	 * not a network sandbox. See packages/ai/request-denial.md for scope and failure modes.
+	 */
+	denyRequests?: boolean;
 	credentials?: CredentialStore;
 	modelsStore?: ModelsStore;
 	authContext?: AuthContext;
@@ -434,7 +440,8 @@ export function mergeHeaders(
 }
 
 class ModelsImpl implements MutableModels {
-	private providers = new Map<string, Provider>();
+	readonly #denyRequests: boolean;
+	readonly #providers = new Map<string, Provider>();
 	private credentials: CredentialStore;
 	private modelsStore: ModelsStore;
 	private authContext: AuthContext;
@@ -444,40 +451,58 @@ class ModelsImpl implements MutableModels {
 	private publicationChains = new Map<string, Promise<unknown>>();
 
 	constructor(options?: CreateModelsOptions) {
+		this.#denyRequests = options?.denyRequests ?? false;
 		this.credentials = options?.credentials ?? new InMemoryCredentialStore();
 		this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore();
 		this.authContext = options?.authContext ?? defaultAuthContext();
 		this.identity = options?.identity;
+
+		// A transparent Proxy is not branded for private fields. Keep methods that access
+		// them on the original receiver without exposing the provider map or denial flag.
+		this.setProvider = this.setProvider.bind(this);
+		this.deleteProvider = this.deleteProvider.bind(this);
+		this.clearProviders = this.clearProviders.bind(this);
+		this.getProviders = this.getProviders.bind(this);
+		this.getProvider = this.getProvider.bind(this);
+		this.getModels = this.getModels.bind(this);
+		this.getAllModels = this.getAllModels.bind(this);
+		this.refresh = this.refresh.bind(this);
+		this.checkAuth = this.checkAuth.bind(this);
+		this.getAvailable = this.getAvailable.bind(this);
+		this.getAllAvailable = this.getAllAvailable.bind(this);
+		this.getAuth = this.getAuth.bind(this);
+		this.login = this.login.bind(this);
+		this.requireProvider = this.requireProvider.bind(this);
 	}
 
 	setProvider(provider: Provider): void {
 		this.supersedeProviderRefresh(provider.id);
-		this.providers.set(provider.id, provider);
+		this.#providers.set(provider.id, provider);
 	}
 
 	deleteProvider(id: string): void {
 		this.supersedeProviderRefresh(id);
-		this.providers.delete(id);
+		this.#providers.delete(id);
 	}
 
 	clearProviders(): void {
-		for (const id of new Set([...this.providers.keys(), ...this.refreshControllers.keys()])) {
+		for (const id of new Set([...this.#providers.keys(), ...this.refreshControllers.keys()])) {
 			this.supersedeProviderRefresh(id);
 		}
-		this.providers.clear();
+		this.#providers.clear();
 	}
 
 	getProviders(): readonly Provider[] {
-		return Array.from(this.providers.values());
+		return this.#denyRequests ? [] : Array.from(this.#providers.values());
 	}
 
 	getProvider(id: string): Provider | undefined {
-		return this.providers.get(id);
+		return this.#denyRequests ? undefined : this.#providers.get(id);
 	}
 
 	getModels(provider?: string): readonly Model<Api>[] {
 		if (provider !== undefined) {
-			const entry = this.providers.get(provider);
+			const entry = this.#providers.get(provider);
 			if (!entry) return [];
 			try {
 				return entry.getModels();
@@ -487,7 +512,7 @@ class ModelsImpl implements MutableModels {
 		}
 
 		const models: Model<Api>[] = [];
-		for (const entry of this.providers.values()) {
+		for (const entry of this.#providers.values()) {
 			try {
 				models.push(...entry.getModels());
 			} catch {
@@ -499,7 +524,7 @@ class ModelsImpl implements MutableModels {
 
 	getAllModels(provider?: string): readonly AnyModel[] {
 		if (provider !== undefined) {
-			const entry = this.providers.get(provider);
+			const entry = this.#providers.get(provider);
 			if (!entry) return [];
 			try {
 				return entry.getAllModels?.() ?? entry.getModels();
@@ -509,7 +534,7 @@ class ModelsImpl implements MutableModels {
 		}
 
 		const models: AnyModel[] = [];
-		for (const entry of this.providers.values()) {
+		for (const entry of this.#providers.values()) {
 			try {
 				models.push(...(entry.getAllModels?.() ?? entry.getModels()));
 			} catch {
@@ -604,7 +629,7 @@ class ModelsImpl implements MutableModels {
 		const errors = new Map<string, Error>();
 		if (callerSignal.aborted) return { aborted: true, errors };
 		const selected = options.providers ? new Set(options.providers) : undefined;
-		const refreshable = Array.from(this.providers.values()).filter(
+		const refreshable = Array.from(this.#providers.values()).filter(
 			(provider): provider is Provider & Required<Pick<Provider, "refreshModels">> =>
 				provider.refreshModels !== undefined && (!selected || selected.has(provider.id)),
 		);
@@ -753,18 +778,18 @@ class ModelsImpl implements MutableModels {
 		const signal = operationSignal(options?.signal);
 		const check = (async () => {
 			signal.throwIfAborted();
-			const provider = this.providers.get(providerId);
+			const provider = this.#providers.get(providerId);
 			if (!provider) return undefined;
 			return this.checkProviderAuth(provider, await this.readCredential(providerId, signal), signal);
 		})();
 		return raceWithAbortSignal(check, signal);
 	}
 
-	private async getAuthenticatedProviders(providerId: string | undefined, signal: AbortSignal) {
+	async #getAuthenticatedProviders(providerId: string | undefined, signal: AbortSignal) {
 		signal.throwIfAborted();
 		const providers = providerId
-			? [this.providers.get(providerId)].filter((entry) => entry !== undefined)
-			: this.getProviders();
+			? [this.#providers.get(providerId)].filter((entry) => entry !== undefined)
+			: Array.from(this.#providers.values());
 		const checks = await Promise.all(
 			providers.map(async (provider) => {
 				const credential = await this.readCredential(provider.id, signal);
@@ -777,7 +802,7 @@ class ModelsImpl implements MutableModels {
 	getAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly Model<Api>[]> {
 		const signal = operationSignal(options?.signal);
 		const available = (async () => {
-			const providers = await this.getAuthenticatedProviders(providerId, signal);
+			const providers = await this.#getAuthenticatedProviders(providerId, signal);
 			return providers.flatMap(({ provider, credential }) => {
 				const models = provider.getModels();
 				return provider.filterModels?.(models, credential) ?? models;
@@ -799,7 +824,7 @@ class ModelsImpl implements MutableModels {
 	getAllAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly AnyModel[]> {
 		const signal = operationSignal(options?.signal);
 		const available = (async () => {
-			const providers = await this.getAuthenticatedProviders(providerId, signal);
+			const providers = await this.#getAuthenticatedProviders(providerId, signal);
 			return providers.flatMap(({ provider, credential }) => {
 				const models = provider.getAllModels?.() ?? provider.getModels();
 				if (provider.filterAllModels) return provider.filterAllModels(models, credential);
@@ -821,7 +846,7 @@ class ModelsImpl implements MutableModels {
 	): Promise<AuthResult | undefined> {
 		const signal = operationSignal(overrides?.signal);
 		const providerId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
-		const provider = this.providers.get(providerId);
+		const provider = this.#providers.get(providerId);
 		if (!provider) return undefined;
 		const result = await resolveProviderAuth(provider, this.credentials, this.authContext, { ...overrides, signal });
 		if (!result || typeof providerOrModel === "string" || !providerOrModel.headers) return result;
@@ -842,7 +867,7 @@ class ModelsImpl implements MutableModels {
 	): Promise<Credential> {
 		const signal = operationSignal(interaction.signal);
 		signal.throwIfAborted();
-		const provider = this.providers.get(providerId);
+		const provider = this.#providers.get(providerId);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${providerId}`);
 		const method = type === "oauth" ? provider.auth.oauth : provider.auth.apiKey;
 		if (!method?.login) {
@@ -907,7 +932,8 @@ class ModelsImpl implements MutableModels {
 	}
 
 	private requireProvider(model: AnyModel): Provider {
-		const provider = this.providers.get(model.provider);
+		if (this.#denyRequests) throw new ModelsError("provider", "Model requests are disabled for this collection");
+		const provider = this.#providers.get(model.provider);
 		if (!provider) {
 			throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
 		}
