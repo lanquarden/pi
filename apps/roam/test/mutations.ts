@@ -2056,7 +2056,7 @@ const MUTATIONS: readonly Mutation[] = [
 	},
 	{
 		rule: "a worker's commands don't inherit its compile cache",
-		file: "src/worker.ts",
+		file: "src/worker-host.ts",
 		find: "	delete process.env.NODE_COMPILE_CACHE;\n",
 		replace: "",
 		tests: ["test/skeleton.test.ts"],

@@ -17,7 +17,7 @@ import {
 	reportError,
 	withCancel,
 } from "@earendil-works/pi-roam/v1";
-import { createModels, loadProvider, WorkerBusy } from "@earendil-works/pi-roam/v1/worker";
+import { createModels, loadProvider, WorkerBusy, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
 import {
 	type InterfaceHeld,
 	lazyKindHarness,
@@ -38,7 +38,19 @@ import { configTools, modelsTool } from "./tools.ts";
 import { typedModelAccess } from "./typed-models.ts";
 
 export default defineFacet((host, self) => {
-	host.serve(ModelProviderCode, { compose: firstByKey((entry: ModelProviderRequests) => entry.kind) });
+	// This host's private descriptor carries only a denial, never its transport or policy.
+	const protectedWorker =
+		(WorkerRuntime as typeof WorkerRuntime & { readonly hostDispatchOnly?: true }).hostDispatchOnly === true;
+	const byKind = firstByKey((entry: ModelProviderRequests) => entry.kind);
+	host.serve(ModelProviderCode, {
+		compose(table, ctx) {
+			const entries = byKind(table, ctx);
+			if (!protectedWorker) return entries;
+			return new Map(
+				Array.from(entries, ([kind, item]) => [kind, { ...item, value: { kind, load: async () => refused() } }]),
+			);
+		},
+	});
 	// The worker's own contribution is the one.
 	host.serve(TypedModels, { compose: (table) => table[0]?.value });
 	// Each built-in kind made when a thing of it is first held: making the 44 (9 versions each) took about 20 ms of every
@@ -94,7 +106,10 @@ export default defineFacet((host, self) => {
 			heldKinds = new Map(things.map(({ thing, kind }) => [thing, kind]));
 			usable = things.filter((held) => held.granted.has("use") && code.value.has(held.kind));
 			inUse.keep(usable);
-			const providers = usable.map((held) => inUse.provider(held));
+			const providers = usable.map((held) => {
+				const provider = inUse.provider(held);
+				return protectedWorker ? catalogOnly(provider) : provider;
+			});
 			refreshes = createModels();
 			for (const provider of providers) refreshes.setProvider(provider);
 			// A provider no longer held with Use ends its runs.
@@ -144,4 +159,21 @@ async function builtIn(providerType: ProviderTypeId): Promise<Provider> {
 	const provider = await loadProvider(providerType);
 	if (provider === undefined) throw new Error(`providers: pi-ai has no provider ${providerType}`);
 	return provider;
+}
+
+/** Only the held model lists, even for callers holding the raw part rather than a Models collection. */
+export function catalogOnly(provider: Provider): Provider {
+	return {
+		id: provider.id,
+		name: provider.name,
+		getModels: () => provider.getModels(),
+		getAllModels: () => provider.getAllModels?.() ?? provider.getModels(),
+		auth: { apiKey: { name: provider.name, resolve: async () => undefined } },
+		stream: refused,
+		streamSimple: refused,
+	};
+}
+
+function refused(): never {
+	throw new Error("Model requests require host dispatch");
 }

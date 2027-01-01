@@ -479,7 +479,9 @@ export async function starting(
 	plugins: Readonly<Record<string, string>> = {},
 	builtIn = PLUGINS,
 	port = 0,
-	options: Pick<TestServerOptions, "leaveOut" | "bases"> & Pick<ServerOptions, "host" | "publicHosts"> = {},
+	options: Pick<TestServerOptions, "leaveOut" | "bases"> &
+		Pick<ServerOptions, "host" | "publicHosts"> &
+		Partial<Pick<ServerOptions, "worker" | "shipped">> = {},
 ) {
 	const dataDir = await mkdtemp(join(tmpdir(), "pi-roam-server-"));
 	// This device's home, a folder of the case's own: nothing the server does reaches the real home.
@@ -498,7 +500,7 @@ export async function starting(
 			home,
 			policy: NO_PLUGIN_POLICY,
 			// The Pi's own plugin root is `inOneDirectory`'s (`root`).
-			shipped: [await builtInRoot(builtIn, options.leaveOut, context)],
+			shipped: [await builtInRoot(builtIn, options.leaveOut, context), ...(options.shipped ?? [])],
 			omitted: await omittedNames(builtIn, options.leaveOut ?? []),
 			bases: options.bases === "installed" ? { kind: "installed" } : { kind: "recorded", bootstrap: SERVER_MODULE },
 			memo: MEMO,
@@ -507,7 +509,7 @@ export async function starting(
 			...(options.host === undefined ? {} : { host: options.host }),
 			...(options.publicHosts === undefined ? {} : { publicHosts: options.publicHosts }),
 			version: "test",
-			worker: WORKER,
+			worker: options.worker ?? WORKER,
 			facets,
 			// The test process's reads of the host packages' names, as every test server shares them.
 			hostExports: HOST_EXPORTS,

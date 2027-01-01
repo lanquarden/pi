@@ -579,7 +579,7 @@ const MUTATIONS: readonly Mutation[] = [
 	},
 	{
 		rule: "the end stops the worker once its step finished",
-		file: "src/worker.ts",
+		file: "src/worker-host.ts",
 		find: "\t\t\t\tclose();\n\t\t\t});",
 		replace: "\t\t\t});",
 		tests: [...RUNTIME, "test/worker.test.ts"],
@@ -642,7 +642,7 @@ const MUTATIONS: readonly Mutation[] = [
 	},
 	{
 		rule: "a worker's end step that throws at once counts as one that rejects",
-		file: "src/worker.ts",
+		file: "src/worker-host.ts",
 		find: "[...steps].map(async ({ step }) => step(context))",
 		replace: "[...steps].map(({ step }) => step(context))",
 		tests: ["test/worker.test.ts"],
@@ -670,7 +670,7 @@ const MUTATIONS: readonly Mutation[] = [
 	},
 	{
 		rule: "a take-back removes exactly its own registration",
-		file: "src/worker.ts",
+		file: "src/worker-host.ts",
 		find: "\t\t\tconst registration = { step };",
 		replace: "\t\t\tconst registration = [...steps].find((each) => each.step === step) ?? { step };",
 		tests: ["test/worker.test.ts"],
