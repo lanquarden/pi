@@ -4,12 +4,14 @@ import type { WatchHandle } from "@earendil-works/chord/watch";
 import type {
 	Api,
 	AssistantMessage,
+	AssistantMessageEventStream,
 	CacheRetention,
 	ClientIdentity,
 	Message,
 	Model,
 	Models,
 	ModelThinkingLevel,
+	SimpleStreamOptions,
 	ThinkingBudgets,
 	Tool,
 	ToolCall,
@@ -871,7 +873,37 @@ export type EnvTarget = {
 	readonly read: DocumentReader;
 };
 
+type RequestInput = {
+	readonly conversationId: ConversationId;
+	readonly taskId: TaskId;
+	readonly attempt: number;
+	readonly model: Model<Api>;
+	readonly signal: AbortSignal;
+	readonly options: Readonly<SimpleStreamOptions>;
+	/** Native context at the attempt's cutoff, before request hooks. */
+	readonly view: ContextView;
+	/** Final hook output for prepare; the plan's projection for stream. */
+	readonly messages: readonly Message[];
+};
+
+/** Host-only generation transport. Return null to refuse, or a fresh dispatch and stream for this attempt only. */
+export type RequestPolicy = {
+	readonly prepare: (
+		input: RequestInput,
+		api: HookApi,
+		context: Context,
+	) => Promise<{
+		readonly messages: readonly Message[];
+		/** Bind immutable payload, route and options, recheck authority and call start once before returning. */
+		readonly dispatch: (start: () => void) => void;
+		/** Start the approved I/O synchronously; no internal retry, redirect or deferred job. */
+		readonly stream: (input: RequestInput) => AssistantMessageEventStream;
+	} | null>;
+};
+
 export type HarnessOptions<Tool extends ToolRegistration = ToolRegistration> = {
+	/** Replaces built-in generation transport for the entire Harness and disables compaction (docs/request-policy.md). */
+	readonly requestPolicy?: RequestPolicy;
 	/** Host-owned adapter for content-free admission/phase telemetry; propagation and metrics are optional. */
 	readonly telemetry?: TelemetryContext;
 	/**

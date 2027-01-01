@@ -48,7 +48,7 @@ import { createCompaction } from "./compaction.ts";
 import { readContext } from "./context.ts";
 import { InboxDoc, withdrawAbortedInputs } from "./inbox.ts";
 import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.ts";
-import { ProviderDoc } from "./provider.ts";
+import { failedResolutions, ProviderDoc, policies, REQUEST_DENIED } from "./provider.ts";
 import { BUILTIN_TASKS } from "./registry.ts";
 import { followRunEnds } from "./run-ends.ts";
 import { type InvocationBinding, TaskScheduler } from "./scheduler.ts";
@@ -141,6 +141,7 @@ class ConversationImpl<Tool extends ToolRegistration> implements Conversation {
 	}
 
 	async compact(instructions: string | undefined, context: Context): Promise<TaskId<CompactionResult>> {
+		if (policies.has(this.#host.tasks.providerSessionIds)) throw new Error(REQUEST_DENIED);
 		this.#host.tasks.resume();
 		const input = { reason: "manual", ...(instructions === undefined ? {} : { instructions }) } as const;
 		return this.#host.harness.commitWith((tx) => createCompaction(tx, this.id, input), context);
@@ -228,6 +229,7 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 		const report = safeReport(options.onReport, options.telemetry ?? NOOP_TELEMETRY_CONTEXT);
 		const now = safeNow(options.now, report);
 		const hostSettings = currentSettings(options.settings);
+		const { requestPolicy: policy, onWake } = options;
 		// Read at each use, as all settings are, but only these fields: they are read on every commit.
 		super(
 			rawStorage,
@@ -241,7 +243,8 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 		const storage = this.storage;
 		this.#options = options;
 		this.#report = report;
-		this.#hostSettings = hostSettings;
+		// Protected callbacks receive neither internal objects nor the policy-bearing options as this.
+		this.#hostSettings = policy === undefined ? hostSettings : () => hostSettings();
 		const settings = () => resolveSettings(hostSettings());
 		const models = currentModels(options.models, options.identity);
 		this.#tasks = new TaskScheduler({
@@ -254,7 +257,7 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 			settings,
 			env: (id, callContext) => this.buildEnv(id, callContext),
 			now,
-			onWake: options.onWake,
+			onWake: policy === undefined || onWake === undefined ? onWake : (wake) => onWake(wake),
 			timers: hostTimers(options.setTimer, (error) => report(error, { kind: "host_error", callback: "setTimer" })),
 			writeAtClose: (writes) => this.writeAtClose(writes),
 			report: this.#report,
@@ -270,6 +273,7 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 			context: withoutAbortSignal(context),
 			readOnly: options.readOnly === true,
 		});
+		if (policy !== undefined) policies.set(this.#tasks.providerSessionIds, policy);
 		this.#submissions = new Submissions(this, now, settings, () => this.#tasks.resume(), options.telemetry);
 		followRunEnds(
 			{
@@ -313,9 +317,13 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 	): Promise<Agent<Tool>> {
 		const registry = snapshot ?? this.#options.registry.snapshot();
 		const state = await this.snapshot(AgentDoc, id, context);
-		return resolveAgent(state, registry, resolveSettings(this.#hostSettings()), (error, extension) =>
-			this.#report(error, { kind: "extension_error", conversationId: id, extension }, context),
-		);
+		let failed = false;
+		const agent = resolveAgent(state, registry, resolveSettings(this.#hostSettings()), (error, extension) => {
+			failed = true;
+			this.#report(error, { kind: "extension_error", conversationId: id, extension }, context);
+		});
+		if (failed && policies.has(this.#tasks.providerSessionIds)) failedResolutions.add(agent);
+		return agent;
 	}
 
 	/** Build a conversation's environment from its current `cwd`; `undefined` without an `env` option. */
@@ -490,7 +498,10 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 						? await tx.forkConversation(target.parentId, target.at, { ownership: target.ownership })
 						: await tx.createConversation({ ownership: target.ownership });
 			if (options.agent !== undefined) await configure(tx, record.id, options.agent);
-			if (options.init !== undefined) await options.init(tx, record.id);
+			if (policies.has(this.#tasks.providerSessionIds)) {
+				const init = options.init;
+				await init?.(tx, record.id);
+			} else if (options.init !== undefined) await options.init(tx, record.id);
 			return record.id;
 		}, context);
 		return new ConversationImpl(id, this.#host);
@@ -507,7 +518,10 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 		await tx.doc(UsageDoc, record.id);
 		await tx.doc(ProviderDoc, record.id);
 		await createAgent(tx, record);
-		await this.#options.conversationCreated?.(tx, record);
+		if (policies.has(this.#tasks.providerSessionIds)) {
+			const created = this.#options.conversationCreated;
+			await created?.(tx, record);
+		} else await this.#options.conversationCreated?.(tx, record);
 	}
 }
 

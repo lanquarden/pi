@@ -119,6 +119,7 @@ export type {
 	Registry,
 	RegistryReader,
 	RegistrySnapshot,
+	RequestPolicy,
 	RunCut,
 	RunEnd,
 	RunEndApi,
